@@ -17,44 +17,102 @@ app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'witanime-resolver' });
 });
 
+// دالة مساعدة باش نجيبو صفحة كاملة مع المتصفح
+async function fetchWithBrowser(url) {
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled'
+    ]
+  });
+
+  const context = await browser.newContext({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    locale: 'ar-SA',
+    viewport: { width: 1280, height: 720 },
+    extraHTTPHeaders: {
+      'accept-language': 'ar-SA,ar;q=0.9,en-US;q=0.8,en;q=0.7',
+      'sec-ch-ua': '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"'
+    }
+  });
+
+  const page = await context.newPage();
+  // إخفاء علامة webdriver
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  });
+
+  return { browser, context, page };
+}
+
 app.get('/search', async (req, res) => {
   const q = req.query.q;
   if (!q) return res.status(400).json({ error: 'missing q' });
+
   let browser;
   try {
-    browser = await chromium.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-    });
-    const context = await browser.newContext({
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      locale: 'ar-SA',
-      viewport: { width: 1280, height: 720 }
-    });
-    const page = await context.newPage();
-    await page.setExtraHTTPHeaders({
-      'sec-ch-ua': '"Chromium";v="120", "Not:A-Brand";v="99"',
-      'sec-ch-ua-mobile': '?0',
-      'sec-ch-ua-platform': '"Windows"'
-    });
-    await page.goto(`${BASE}/search?q=${encodeURIComponent(q)}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForTimeout(3500);
+    const b = await fetchWithBrowser(`${BASE}/search?q=${encodeURIComponent(q)}`);
+    browser = b.browser;
+    const page = b.page;
+
+    // نستناو حتى يتحمل المحتوى الديناميكي
+    await page.goto(`${BASE}/search?q=${encodeURIComponent(q)}`, {
+      waitUntil: 'networkidle',
+      timeout: 60000
+    }).catch(() => {});
+
+    // نستناو زيادة باش Livewire يكمل
+    await page.waitForTimeout(5000);
+
+    // نقلبو على النتائج بأي طريقة ممكنة
     const results = await page.evaluate(() => {
       const out = [];
       const seen = new Set();
-      document.querySelectorAll('a[href*="/anime/"], a[href*="/watch/"], .anime-card, .episodes-card, article').forEach(el => {
-        let a = el.tagName === 'A' ? el : el.querySelector('a[href*="/anime/"], a[href*="/watch/"]');
-        if (!a) return;
+
+      // طريقة 1: أي رابط فيه /anime/ أو /watch/
+      document.querySelectorAll('a').forEach(a => {
         const href = a.getAttribute('href') || '';
-        const title = (a.getAttribute('title') || a.textContent || '').trim().replace(/\s+/g, ' ');
-        const m = href.match(/\/(?:anime|watch)\/([^\/]+)/);
-        if (m && title && !seen.has(m[1])) {
-          seen.add(m[1]);
-          out.push({ slug: m[1], title });
+        const m = href.match(/\/(?:anime|watch|series)\/([^\/\?#]+)/);
+        if (m) {
+          const slug = m[1];
+          if (!seen.has(slug)) {
+            const title = (a.textContent || '').trim().replace(/\s+/g, ' ') || slug;
+            seen.add(slug);
+            out.push({ slug, title: title.slice(0, 100) });
+          }
         }
       });
+
+      // طريقة 2: بطاقات فيها data-* attributes
+      document.querySelectorAll('[data-slug], [data-anime], [data-id]').forEach(el => {
+        const slug = el.getAttribute('data-slug') || el.getAttribute('data-anime');
+        const title = (el.textContent || '').trim().replace(/\s+/g, ' ');
+        if (slug && title && !seen.has(slug)) {
+          seen.add(slug);
+          out.push({ slug, title: title.slice(0, 100) });
+        }
+      });
+
       return out.slice(0, 20);
     });
+
+    // إلا ما لقيناش نتائج، نرجعو معلومات التشخيص
+    if (!results.length) {
+      const title = await page.title().catch(() => '');
+      const url = page.url();
+      const bodyText = await page.evaluate(() => document.body.innerText.slice(0, 500)).catch(() => '');
+      await browser.close();
+      return res.json({
+        results: [],
+        debug: { title, url, bodyPreview: bodyText }
+      });
+    }
+
     await browser.close();
     res.json({ results });
   } catch (err) {
@@ -74,25 +132,10 @@ app.get('/resolve', async (req, res) => {
 
   let browser;
   try {
-    browser = await chromium.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-    });
-
-    const context = await browser.newContext({
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      locale: 'ar-SA',
-      viewport: { width: 1280, height: 720 }
-    });
-
-    const page = await context.newPage();
+    const b = await fetchWithBrowser(`${BASE}/episode/${encodeURIComponent(slug)}-${ep}/`);
+    browser = b.browser;
+    const page = b.page;
     const sources = [];
-
-    await page.setExtraHTTPHeaders({
-      'sec-ch-ua': '"Chromium";v="120", "Not:A-Brand";v="99"',
-      'sec-ch-ua-mobile': '?0',
-      'sec-ch-ua-platform': '"Windows"'
-    });
 
     page.on('response', (response) => {
       const url = response.url();
@@ -113,23 +156,44 @@ app.get('/resolve', async (req, res) => {
       }
     });
 
-    const episodeUrl = `${BASE}/episode/${encodeURIComponent(slug)}-${ep}/`;
-    await page.goto(episodeUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForTimeout(4000);
+    await page.goto(`${BASE}/episode/${encodeURIComponent(slug)}-${ep}/`, {
+      waitUntil: 'networkidle',
+      timeout: 60000
+    }).catch(() => {});
+    await page.waitForTimeout(3000);
 
-    try {
-      const serverBtn = await page.$('.server-card, .watch-btn, a[href*="watch"], .episode-server');
-      if (serverBtn) {
-        await serverBtn.click();
-        await page.waitForTimeout(4000);
-      }
-    } catch (e) {}
+    // نحاولو نضغطو على أزرار السيرفرات
+    const selectors = [
+      '.server-card',
+      '.watch-btn',
+      'a[href*="watch"]',
+      '.episode-server',
+      'button:has-text("مشاهدة")',
+      'button:has-text("Watch")',
+      '[data-server]',
+      '.server'
+    ];
+    for (const sel of selectors) {
+      try {
+        const el = await page.$(sel);
+        if (el) {
+          await el.click({ timeout: 5000 });
+          await page.waitForTimeout(5000);
+          break;
+        }
+      } catch (e) {}
+    }
 
     await page.waitForTimeout(5000);
     await browser.close();
 
     if (!sources.length) {
-      return res.status(404).json({ error: 'no video source found', slug, ep });
+      return res.status(404).json({
+        error: 'no video source found',
+        slug,
+        ep,
+        hint: 'قد يحتاج الموقع لجلسة أو Cloudflare clearance'
+      });
     }
 
     res.json({ slug, ep: Number(ep), sources });
