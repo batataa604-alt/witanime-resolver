@@ -3,7 +3,7 @@ const { chromium } = require('playwright');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const BASE = process.env.WITANIME_BASE_URL || 'https://witanime.site';
+const BASE = process.env.WITANIME_BASE_URL || 'https://www.witanime.net';
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -17,8 +17,7 @@ app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'witanime-resolver' });
 });
 
-// دالة مساعدة باش نجيبو صفحة كاملة مع المتصفح
-async function fetchWithBrowser(url) {
+async function launchBrowser() {
   const browser = await chromium.launch({
     headless: true,
     args: [
@@ -28,7 +27,6 @@ async function fetchWithBrowser(url) {
       '--disable-blink-features=AutomationControlled'
     ]
   });
-
   const context = await browser.newContext({
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
     locale: 'ar-SA',
@@ -40,41 +38,31 @@ async function fetchWithBrowser(url) {
       'sec-ch-ua-platform': '"Windows"'
     }
   });
-
   const page = await context.newPage();
-  // إخفاء علامة webdriver
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
   });
-
   return { browser, context, page };
 }
 
 app.get('/search', async (req, res) => {
   const q = req.query.q;
   if (!q) return res.status(400).json({ error: 'missing q' });
-
   let browser;
   try {
-    const b = await fetchWithBrowser(`${BASE}/search?q=${encodeURIComponent(q)}`);
+    const b = await launchBrowser();
     browser = b.browser;
     const page = b.page;
 
-    // نستناو حتى يتحمل المحتوى الديناميكي
     await page.goto(`${BASE}/search?q=${encodeURIComponent(q)}`, {
       waitUntil: 'networkidle',
       timeout: 60000
     }).catch(() => {});
+    await page.waitForTimeout(4000);
 
-    // نستناو زيادة باش Livewire يكمل
-    await page.waitForTimeout(5000);
-
-    // نقلبو على النتائج بأي طريقة ممكنة
     const results = await page.evaluate(() => {
       const out = [];
       const seen = new Set();
-
-      // طريقة 1: أي رابط فيه /anime/ أو /watch/
       document.querySelectorAll('a').forEach(a => {
         const href = a.getAttribute('href') || '';
         const m = href.match(/\/(?:anime|watch|series)\/([^\/\?#]+)/);
@@ -87,30 +75,15 @@ app.get('/search', async (req, res) => {
           }
         }
       });
-
-      // طريقة 2: بطاقات فيها data-* attributes
-      document.querySelectorAll('[data-slug], [data-anime], [data-id]').forEach(el => {
-        const slug = el.getAttribute('data-slug') || el.getAttribute('data-anime');
-        const title = (el.textContent || '').trim().replace(/\s+/g, ' ');
-        if (slug && title && !seen.has(slug)) {
-          seen.add(slug);
-          out.push({ slug, title: title.slice(0, 100) });
-        }
-      });
-
       return out.slice(0, 20);
     });
 
-    // إلا ما لقيناش نتائج، نرجعو معلومات التشخيص
     if (!results.length) {
       const title = await page.title().catch(() => '');
       const url = page.url();
       const bodyText = await page.evaluate(() => document.body.innerText.slice(0, 500)).catch(() => '');
       await browser.close();
-      return res.json({
-        results: [],
-        debug: { title, url, bodyPreview: bodyText }
-      });
+      return res.json({ results: [], debug: { title, url, bodyPreview: bodyText } });
     }
 
     await browser.close();
@@ -124,15 +97,13 @@ app.get('/search', async (req, res) => {
 app.get('/resolve', async (req, res) => {
   const id = req.query.id;
   if (!id) return res.status(400).json({ error: 'missing id parameter' });
-
   const [slug, ep] = String(id).split('|');
   if (!slug || !ep) {
     return res.status(400).json({ error: 'id must be in format slug|episode' });
   }
-
   let browser;
   try {
-    const b = await fetchWithBrowser(`${BASE}/episode/${encodeURIComponent(slug)}-${ep}/`);
+    const b = await launchBrowser();
     browser = b.browser;
     const page = b.page;
     const sources = [];
@@ -156,13 +127,10 @@ app.get('/resolve', async (req, res) => {
       }
     });
 
-    await page.goto(`${BASE}/episode/${encodeURIComponent(slug)}-${ep}/`, {
-      waitUntil: 'networkidle',
-      timeout: 60000
-    }).catch(() => {});
+    const episodeUrl = `${BASE}/episode/${encodeURIComponent(slug)}-${ep}/`;
+    await page.goto(episodeUrl, { waitUntil: 'networkidle', timeout: 60000 }).catch(() => {});
     await page.waitForTimeout(3000);
 
-    // نحاولو نضغطو على أزرار السيرفرات
     const selectors = [
       '.server-card',
       '.watch-btn',
@@ -188,12 +156,7 @@ app.get('/resolve', async (req, res) => {
     await browser.close();
 
     if (!sources.length) {
-      return res.status(404).json({
-        error: 'no video source found',
-        slug,
-        ep,
-        hint: 'قد يحتاج الموقع لجلسة أو Cloudflare clearance'
-      });
+      return res.status(404).json({ error: 'no video source found', slug, ep });
     }
 
     res.json({ slug, ep: Number(ep), sources });
