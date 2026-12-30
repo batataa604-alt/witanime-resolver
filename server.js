@@ -17,6 +17,43 @@ app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'witanime-resolver' });
 });
 
+app.get('/search', async (req, res) => {
+  const q = req.query.q;
+  if (!q) return res.status(400).json({ error: 'missing q' });
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    });
+    const context = await browser.newContext({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      locale: 'ar-SA'
+    });
+    const page = await context.newPage();
+    await page.goto(`${BASE}/?s=${encodeURIComponent(q)}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(3000);
+    const results = await page.evaluate(() => {
+      const out = [];
+      document.querySelectorAll('.anime-card, .episodes-card, article, .anime-list-content li').forEach(el => {
+        const a = el.querySelector('a[href*="/anime/"]');
+        const title = el.querySelector('h3, h2, .title, .anime-card-title')?.textContent?.trim();
+        if (a && title) {
+          const href = a.getAttribute('href') || '';
+          const m = href.match(/\/anime\/([^\/]+)/);
+          if (m) out.push({ slug: m[1], title });
+        }
+      });
+      return out;
+    });
+    await browser.close();
+    res.json({ results });
+  } catch (err) {
+    if (browser) await browser.close().catch(() => {});
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/resolve', async (req, res) => {
   const id = req.query.id;
   if (!id) return res.status(400).json({ error: 'missing id parameter' });
