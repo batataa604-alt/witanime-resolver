@@ -3,7 +3,7 @@ const { chromium } = require('playwright');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const BASE = process.env.WITANIME_BASE_URL || 'https://witanime.you';
+const BASE = process.env.WITANIME_BASE_URL || 'https://witanime.site';
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -28,23 +28,32 @@ app.get('/search', async (req, res) => {
     });
     const context = await browser.newContext({
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      locale: 'ar-SA'
+      locale: 'ar-SA',
+      viewport: { width: 1280, height: 720 }
     });
     const page = await context.newPage();
-    await page.goto(`${BASE}/?s=${encodeURIComponent(q)}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForTimeout(3000);
+    await page.setExtraHTTPHeaders({
+      'sec-ch-ua': '"Chromium";v="120", "Not:A-Brand";v="99"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"'
+    });
+    await page.goto(`${BASE}/search?q=${encodeURIComponent(q)}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(3500);
     const results = await page.evaluate(() => {
       const out = [];
-      document.querySelectorAll('.anime-card, .episodes-card, article, .anime-list-content li').forEach(el => {
-        const a = el.querySelector('a[href*="/anime/"]');
-        const title = el.querySelector('h3, h2, .title, .anime-card-title')?.textContent?.trim();
-        if (a && title) {
-          const href = a.getAttribute('href') || '';
-          const m = href.match(/\/anime\/([^\/]+)/);
-          if (m) out.push({ slug: m[1], title });
+      const seen = new Set();
+      document.querySelectorAll('a[href*="/anime/"], a[href*="/watch/"], .anime-card, .episodes-card, article').forEach(el => {
+        let a = el.tagName === 'A' ? el : el.querySelector('a[href*="/anime/"], a[href*="/watch/"]');
+        if (!a) return;
+        const href = a.getAttribute('href') || '';
+        const title = (a.getAttribute('title') || a.textContent || '').trim().replace(/\s+/g, ' ');
+        const m = href.match(/\/(?:anime|watch)\/([^\/]+)/);
+        if (m && title && !seen.has(m[1])) {
+          seen.add(m[1]);
+          out.push({ slug: m[1], title });
         }
       });
-      return out;
+      return out.slice(0, 20);
     });
     await browser.close();
     res.json({ results });
@@ -78,6 +87,12 @@ app.get('/resolve', async (req, res) => {
 
     const page = await context.newPage();
     const sources = [];
+
+    await page.setExtraHTTPHeaders({
+      'sec-ch-ua': '"Chromium";v="120", "Not:A-Brand";v="99"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"'
+    });
 
     page.on('response', (response) => {
       const url = response.url();
